@@ -1,0 +1,15 @@
+services:
+  gateway-drill:
+    build: .
+    image: gateway-drill:local
+    container_name: gateway-drill
+    ports:
+      - "8000:8000/tcp"   # FastAPI /docs
+      - "9001:9001/udp"   # echo-a 回显端
+      - "9002:9002/udp"   # echo-b 回显端
+    environment:
+      ECHO_BIND_HOST: "0.0.0.0"
+      ECHO_DEST_HOST: "127.0.0.1"
+      ECHO_A_PORT: "9001"
+      ECHO_B_PORT: "9002"
+    restart: unless-stopped
