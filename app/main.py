@@ -85,22 +85,33 @@ async def withdraw_trial():
 
 # ---- 探测 ----
 @app.post("/probes", status_code=201, tags=["probes"],
-          summary="按最长前缀匹配实发 UDP 探测，返回实收端与试改状态")
+          summary="按最长前缀匹配实发 UDP 探测，返回实收端与作废/试改状态",
+          description=(
+              "按最长前缀匹配实发 UDP，默认在 `wait` 秒内等待回包。等待期间若"
+              "匹配前缀或下一跳曾发生变化，探测会被粘性作废（路由切走又切回也"
+              "仍然作废）；作废后到达的回包照样记录 `replied_from`。本请求会在"
+              "原 `wait` 上限内继续等回包：回包一到就把实收端与 `void` 状态一并"
+              "返回；上限到期仍无回包则返回当前记录（可能已被改路标记作废）。"
+          ))
 async def send_probe(
     body: ProbeRequest,
     wait: float = Query(1.0, ge=0.0, le=5.0,
-                        description="等待回包的秒数（本地回显通常立即返回）"),
+                        description="等待回包的秒数（本地回显通常立即返回；最大 5s）"),
 ):
     p = manager.send_probe(body.target)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + wait
-    while p.status == "pending" and loop.time() < deadline:
-        await asyncio.sleep(0.02)
+    if wait > 0:
+        # 等回包事件而非仅等 status 翻页：路由提前作废不会让请求丢下回包记录；
+        # 放行暂扣回包后，本请求随回包结算一并返回 replied_from + void。
+        try:
+            await asyncio.wait_for(p.reply_event.wait(), timeout=wait)
+        except asyncio.TimeoutError:
+            pass
     manager.refresh()
     return {"probe": manager.probe_view(p), "trial": manager.last_trial_view()}
 
 
-@app.get("/probes", tags=["probes"], summary="探测记录（路由已变的挂起探测标记作废）")
+@app.get("/probes", tags=["probes"],
+         summary="探测记录（路由曾变的探测标记作废；作废探测的回包仍显示实收端）")
 async def list_probes():
     return {
         "probes": [manager.probe_view(p) for p in manager.list_probes()],

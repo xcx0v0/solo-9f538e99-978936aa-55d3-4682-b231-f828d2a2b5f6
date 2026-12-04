@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import httpx
@@ -125,10 +126,13 @@ def test_late_reply_after_deadline_void_and_rolled_back(client):
     released = client.post("/endpoints/echo-b/release").json()["released"]
     assert released == 1
     time.sleep(0.5)
-    probes = client.get("/probes").json()["probes"]
-    assert probes[0]["token"] == probe["token"]
-    assert probes[0]["status"] == "void"
-    assert "route_changed" in probes[0]["detail"]
+    probes = client.get("/probes").json()
+    assert probes["probes"][0]["token"] == probe["token"]
+    assert probes["probes"][0]["status"] == "void"
+    assert "route_changed" in probes["probes"][0]["detail"]
+    # 作废后才到的回包仍要记录实收端（回包由 echo-b 暂扣后放行）
+    assert probes["probes"][0]["replied_from"] == "echo-b"
+    assert probes["stray_replies"] == 0
     assert committed_map(client)["10.1.0.0/16"] == "echo-a"
     assert client.get("/trials/current").json() is None
 
@@ -189,10 +193,14 @@ def test_route_change_voids_pending_probe(client):
     # 旧回包到达 → 作废
     client.post("/endpoints/echo-b/release")
     time.sleep(0.5)
-    probes = client.get("/probes").json()["probes"]
+    listed = client.get("/probes").json()
+    probes = listed["probes"]
     assert probes[0]["token"] == probe["token"]
     assert probes[0]["status"] == "void"
     assert "route_changed" in probes[0]["detail"]
+    # 路由已切到 echo-a，但迟到回包物理上来自 echo-b，实收端不得丢
+    assert probes[0]["replied_from"] == "echo-b"
+    assert listed["stray_replies"] == 0
 
 
 def test_trial_validation(client):
@@ -221,3 +229,192 @@ def test_trial_validation(client):
     assert r.status_code == 400
     r = client.post("/probes", json={"target": "not-an-ip"})
     assert r.status_code == 400
+
+
+# ---- 作废与收包记录修复的回归场景（2026-12-04） ----
+
+def _post_probe_in_thread(base: str, payload: dict, wait: float, box: dict) -> None:
+    """后台线程发 POST /probes，记录原请求的发出/返回时刻与响应。"""
+    box["mono_start"] = time.monotonic()
+    box["wall_start"] = time.time()
+    done = threading.Event()
+    box["done"] = done
+    try:
+        with httpx.Client(base_url=base, timeout=15) as c:
+            r = c.post("/probes", json=payload, params={"wait": wait})
+        box["status_code"] = r.status_code
+        box["body"] = r.json()
+    except Exception as exc:  # noqa: BLE001 - 测试需要把异常带回主线程
+        box["error"] = repr(exc)
+    finally:
+        box["mono_end"] = time.monotonic()
+        box["wall_end"] = time.time()
+        done.set()
+
+
+def _find_probe(client, token: str) -> dict:
+    return next(p for p in client.get("/probes").json()["probes"] if p["token"] == token)
+
+
+def test_list_before_release_still_records_replied_from(client):
+    """场景一（原缺陷 1）：改路 → 先查列表（已标记 void）→ 再放行暂扣回包，
+    原探测记录必须仍显示实收端，回包不得计入 stray。"""
+    client.post("/endpoints/echo-b/hold")
+    r = client.post("/probes", json={"target": "10.2.0.9"}, params={"wait": 0.2})
+    probe = r.json()["probe"]
+    token = probe["token"]
+    assert probe["status"] == "pending" and probe["replied_from"] is None
+
+    assert client.post("/routes", json={
+        "prefix": "10.2.0.0/16", "endpoint": "echo-a"}).status_code == 200
+
+    listed = client.get("/probes").json()
+    rec = next(p for p in listed["probes"] if p["token"] == token)
+    assert rec["status"] == "void" and rec["route_dirty"] is True
+    assert rec["replied_from"] is None  # 回包尚在暂扣，此刻确实未收
+
+    assert client.post("/endpoints/echo-b/release").json()["released"] == 1
+    time.sleep(0.6)
+
+    listed = client.get("/probes").json()
+    rec = next(p for p in listed["probes"] if p["token"] == token)
+    assert rec["status"] == "void"
+    assert rec["route_dirty"] is True
+    assert "route_changed" in rec["detail"]
+    assert rec["replied_from"] == "echo-b"  # 实收端不丢
+    assert rec["replied_at"] is not None
+    assert listed["stray_replies"] == 0    # 回包被正常认领，未当 stray
+    assert committed_map(client)["10.2.0.0/16"] == "echo-a"
+
+
+def test_route_flap_away_and_back_keeps_probe_void(client):
+    """场景二（原缺陷 2）：不查列表，路由切走又切回后才放行，
+    旧探测因“期间变过”必须粘性作废，不能判 confirmed。"""
+    client.post("/endpoints/echo-b/hold")
+    r = client.post("/probes", json={"target": "10.2.0.9"}, params={"wait": 0.2})
+    token = r.json()["probe"]["token"]
+    assert r.json()["probe"]["endpoint"] == "echo-b"
+
+    assert client.post("/routes", json={
+        "prefix": "10.2.0.0/16", "endpoint": "echo-a"}).status_code == 200
+    # 切回原样：当前签名与发出时一致，但漂移已粘性记录
+    assert client.post("/routes", json={
+        "prefix": "10.2.0.0/16", "endpoint": "echo-b"}).status_code == 200
+
+    client.post("/endpoints/echo-b/release")
+    time.sleep(0.6)
+
+    rec = _find_probe(client, token)
+    assert rec["status"] == "void"
+    assert rec["route_dirty"] is True
+    assert "route_changed" in rec["detail"]
+    assert rec["replied_from"] == "echo-b"
+
+
+def test_withdraw_and_reopen_identical_trial_old_probe_never_confirms(client):
+    """场景三（原缺陷 3）：经试改路由发出的探测被暂扣；撤回试改后原样重开，
+    旧探测放行回包只能作废，不得确认新试改（实例 id 隔离 + 路由粘性作废）。"""
+    client.post("/endpoints/echo-b/hold")
+    t1 = client.post("/trials", json={
+        "prefix": "10.1.0.0/16", "new_endpoint": "echo-b",
+        "confirm_seconds": 60}).json()
+    r = client.post("/probes", json={"target": "10.1.0.9"}, params={"wait": 0.2})
+    probe = r.json()["probe"]
+    token = probe["token"]
+    assert probe["trial_id"] == t1["id"]
+    assert probe["endpoint"] == "echo-b"
+
+    withdrawn = client.delete("/trials/current").json()
+    assert withdrawn["id"] == t1["id"]
+    assert withdrawn["status"] == "rolled_back"
+    assert withdrawn["reason"] == "manual_withdraw"
+    assert effective_map(client)["10.1.0.0/16"] == "echo-a"
+
+    t2 = client.post("/trials", json={
+        "prefix": "10.1.0.0/16", "new_endpoint": "echo-b",
+        "confirm_seconds": 60}).json()
+    assert t2["id"] != t1["id"]
+    assert effective_map(client)["10.1.0.0/16"] == "echo-b"
+
+    assert client.post("/endpoints/echo-b/release").json()["released"] == 1
+    time.sleep(0.6)
+
+    rec = _find_probe(client, token)
+    assert rec["status"] == "void"
+    assert rec["route_dirty"] is True
+    assert rec["replied_from"] == "echo-b"
+    assert rec["trial_id"] == t1["id"]  # 仍绑定旧试改实例
+
+    # 新试改必须仍在途、未被旧探测确认
+    current = client.get("/trials/current").json()
+    assert current is not None
+    assert current["id"] == t2["id"]
+    assert current["status"] == "pending"
+    assert current["confirmed_by"] is None
+    # 旧试改留在历史里且为手动撤回；没有任何试改被该旧 token 确认
+    history = client.get("/trials/history").json()
+    t1_view = next(t for t in history if t["id"] == t1["id"])
+    assert t1_view["status"] == "rolled_back"
+    assert t1_view["reason"] == "manual_withdraw"
+    assert all(t["confirmed_by"] != token for t in history)
+
+
+def test_waiting_post_returns_void_and_receiver_after_list_then_release(client):
+    """场景四（等待中改路 + 查表后放行）：长等待的 POST /probes 不提前返回，
+    放行回包后在原 wait 上限内返回，响应同时带实收端与 void 状态；
+    并记录原请求的发出/返回时刻。"""
+    client.post("/endpoints/echo-b/hold")
+    box: dict = {}
+    worker = threading.Thread(
+        target=_post_probe_in_thread,
+        args=(BASE, {"target": "10.2.0.9"}, 5.0, box),
+        daemon=True,
+    )
+    worker.start()
+
+    # 等探测真正发出并出现在列表中
+    token = None
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        probes = client.get("/probes").json()["probes"]
+        if probes:
+            token = probes[0]["token"]
+            break
+        time.sleep(0.05)
+    assert token is not None
+
+    time.sleep(0.25)  # 让原 HTTP 请求稳定进入等待
+    assert client.post("/routes", json={
+        "prefix": "10.2.0.0/16", "endpoint": "echo-a"}).status_code == 200
+    listed = client.get("/probes").json()  # 先查表
+    rec = next(p for p in listed["probes"] if p["token"] == token)
+    assert rec["status"] == "void" and rec["replied_from"] is None
+
+    # 放行前，原请求必须仍在等待（未提前返回）
+    time.sleep(0.4)
+    assert not box["done"].is_set(), "原 POST /probes 在放行回包前不应返回"
+
+    release_mono = time.monotonic()
+    assert client.post("/endpoints/echo-b/release").json()["released"] == 1
+
+    worker.join(10)
+    assert not worker.is_alive(), "原 POST /probes 未在超时内返回"
+    assert "error" not in box, box.get("error")
+    assert box["status_code"] == 201, box.get("body")
+    body_probe = box["body"]["probe"]
+    assert body_probe["token"] == token
+    assert body_probe["status"] == "void"
+    assert body_probe["route_dirty"] is True
+    assert body_probe["replied_from"] == "echo-b"  # 实收端与作废状态一并返回
+
+    elapsed_total = box["mono_end"] - box["mono_start"]
+    after_release = box["mono_end"] - release_mono
+    assert 0.0 <= after_release < 2.0       # 放行后很快随回包返回
+    assert elapsed_total < 5.0 + 2.0        # 未超出原 wait(5s) 上限太多
+    print(
+        f"\n[timing] 原 POST /probes: 发出 wall={time.strftime('%H:%M:%S', time.gmtime(box['wall_start']))}"
+        f".{int(box['wall_start'] % 1 * 1000):03d}Z "
+        f"返回 wall={time.strftime('%H:%M:%S', time.gmtime(box['wall_end']))}"
+        f".{int(box['wall_end'] % 1 * 1000):03d}Z "
+        f"总耗时={elapsed_total:.3f}s；放行后 {after_release:.3f}s 返回"
+    )
